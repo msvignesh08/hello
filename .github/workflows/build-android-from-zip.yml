@@ -94,11 +94,6 @@ jobs:
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.11.1"
-
       - name: Extract ZIP safely
         env:
           ZIP_PATH: ${{ steps.zip.outputs.path }}
@@ -146,6 +141,11 @@ jobs:
           fi
           echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
           echo "Building project at $PROJECT_DIR"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
 
       - name: Compile debug APK
         working-directory: ${{ steps.project.outputs.dir }}
