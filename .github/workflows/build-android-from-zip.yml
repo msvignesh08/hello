@@ -1,13 +1,15 @@
-name: Build Android APK from ZIP
+name: Build Android APK from uploaded ZIP
 
 on:
   push:
+    branches:
+      - main
     paths:
       - "input/*.zip"
   workflow_dispatch:
     inputs:
       zip_path:
-        description: "Repository path to the Android project ZIP (for example: input/Evolve-2_9_6.zip)"
+        description: "ZIP path inside the repository"
         required: true
         default: "input/Evolve-2_9_6.zip"
         type: string
@@ -16,132 +18,165 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-zip-build-${{ github.ref }}
+  group: android-apk-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Extract ZIP and build APK
+    name: Extract and compile Android app
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Select ZIP input
-        id: source
+      - name: Choose uploaded ZIP
+        id: zip
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_ZIP: ${{ inputs.zip_path }}
         run: |
+          set -euo pipefail
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             ZIP_PATH="$INPUT_ZIP"
           else
-            ZIP_PATH="$(find input -maxdepth 1 -type f -iname '*.zip' -print -quit 2>/dev/null || true)"
+            mapfile -t ZIPS < <(find input -maxdepth 1 -type f -iname '*.zip' -print | sort)
+            if [[ "${#ZIPS[@]}" -ne 1 ]]; then
+              echo "::error::Upload exactly one .zip file into the input/ folder. Found ${#ZIPS[@]}."
+              exit 1
+            fi
+            ZIP_PATH="${ZIPS[0]}"
           fi
 
-          if [[ -z "$ZIP_PATH" || ! -f "$ZIP_PATH" ]]; then
-            echo "::error::No ZIP found. Upload the Android project ZIP into input/ or provide zip_path."
+          if [[ ! -f "$ZIP_PATH" || "${ZIP_PATH,,}" != *.zip ]]; then
+            echo "::error::ZIP file not found or file is not a .zip: $ZIP_PATH"
             exit 1
           fi
 
-          case "$ZIP_PATH" in
-            *.zip|*.ZIP) ;;
-            *) echo "::error::The input must be a .zip file."; exit 1 ;;
-          esac
-          echo "zip_path=$ZIP_PATH" >> "$GITHUB_OUTPUT"
+          python3 - "$ZIP_PATH" <<'PY'
+          import sys, zipfile
+          p = sys.argv[1]
+          if not zipfile.is_zipfile(p):
+              raise SystemExit("Uploaded file is not a valid ZIP archive.")
+          with zipfile.ZipFile(p) as z:
+              bad = z.testzip()
+              if bad:
+                  raise SystemExit(f"ZIP integrity check failed at: {bad}")
+          print("ZIP integrity check passed.")
+          PY
 
-      - name: Set up Java 17
+          echo "path=$ZIP_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Install Android SDK components
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)"
+          fi
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo "::error::Android SDK command-line tools (sdkmanager) were not found on the runner."
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Install Android platform and build tools
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
-
-      - name: Set up Gradle 8.11.1
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.11.1"
 
-      - name: Extract project ZIP safely
+      - name: Extract ZIP safely
         env:
-          ZIP_PATH: ${{ steps.source.outputs.zip_path }}
+          ZIP_PATH: ${{ steps.zip.outputs.path }}
         run: |
           python3 - <<'PY'
-          import os
-          import pathlib
-          import stat
-          import zipfile
-
+          import os, pathlib, stat, zipfile
           archive = pathlib.Path(os.environ["ZIP_PATH"])
           destination = pathlib.Path("android-source").resolve()
           destination.mkdir(parents=True, exist_ok=True)
-
           with zipfile.ZipFile(archive) as zf:
               for info in zf.infolist():
-                  name = info.filename
-                  target = (destination / name).resolve()
-
+                  target = (destination / info.filename).resolve()
                   if target != destination and destination not in target.parents:
-                      raise SystemExit(f"Unsafe ZIP entry path: {name}")
-
+                      raise SystemExit(f"Unsafe ZIP path: {info.filename}")
                   mode = info.external_attr >> 16
                   if stat.S_ISLNK(mode):
-                      raise SystemExit(f"Symbolic links are not allowed: {name}")
+                      raise SystemExit(f"ZIP symlink not permitted: {info.filename}")
                   if info.file_size > 250 * 1024 * 1024:
-                      raise SystemExit(f"ZIP entry is too large: {name}")
-                  if info.file_size and not info.compress_size:
-                      raise SystemExit(f"Invalid compressed entry: {name}")
+                      raise SystemExit(f"ZIP entry too large: {info.filename}")
                   if info.compress_size and info.file_size / info.compress_size > 200:
-                      raise SystemExit(f"Suspicious compression ratio: {name}")
-
+                      raise SystemExit(f"Suspicious compression ratio: {info.filename}")
                   zf.extract(info, destination)
-
-          print(f"Extracted {archive} into {destination}")
+          print("ZIP extracted safely.")
           PY
 
-      - name: Locate Android Gradle project
+      - name: Find Android Gradle project
         id: project
         shell: bash
         run: |
-          SETTINGS="$(find android-source -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)"
-          if [[ -z "$SETTINGS" ]]; then
-            echo "::error::No settings.gradle(.kts) found. ZIP must contain an Android Gradle project."
+          set -euo pipefail
+          mapfile -t SETTINGS < <(find android-source -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print)
+          if [[ "${#SETTINGS[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one Android Gradle project settings file; found ${#SETTINGS[@]}."
+            printf '%s\n' "${SETTINGS[@]}"
             exit 1
           fi
-
-          PROJECT_DIR="$(dirname "$SETTINGS")"
+          PROJECT_DIR="$(dirname "${SETTINGS[0]}")"
           if [[ ! -f "$PROJECT_DIR/build.gradle" && ! -f "$PROJECT_DIR/build.gradle.kts" ]]; then
-            echo "::error::Root Gradle build file not found beside settings file."
+            echo "::error::Root build.gradle(.kts) is missing."
             exit 1
           fi
+          if [[ ! -d "$PROJECT_DIR/app" ]]; then
+            echo "::error::No app/ module found. This workflow expects a standard Android application module named app."
+            exit 1
+          fi
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Building project at $PROJECT_DIR"
 
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Android project root: $PROJECT_DIR"
-
-      - name: Build debug APK
-        working-directory: ${{ steps.project.outputs.project_dir }}
+      - name: Compile debug APK
+        working-directory: ${{ steps.project.outputs.dir }}
         shell: bash
         run: |
+          set -euo pipefail
           if [[ -f ./gradlew ]]; then
             chmod +x ./gradlew
             ./gradlew --no-daemon --stacktrace assembleDebug
           else
-            echo "No Gradle wrapper in ZIP; using the provisioned Gradle 8.11.1."
             gradle --no-daemon --stacktrace assembleDebug
           fi
 
-      - name: Upload APK artifact
+      - name: Verify APK output
+        id: apk
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          APK="$(find "$PROJECT_DIR" -type f -path '*/build/outputs/apk/*' -name '*.apk' -print -quit)"
+          if [[ -z "$APK" ]]; then
+            echo "::error::Gradle completed but no APK was produced."
+            exit 1
+          fi
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+          ls -lh "$APK"
+
+      - name: Publish APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Evolve-2.9.6-debug-apk
-          path: ${{ steps.project.outputs.project_dir }}/**/build/outputs/apk/**/*.apk
+          name: Android-APK
+          path: ${{ steps.apk.outputs.path }}
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
