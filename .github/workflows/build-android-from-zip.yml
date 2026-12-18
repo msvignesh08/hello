@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "input/*.zip"
+      - ".github/workflows/build-android-from-zip.yml"
   workflow_dispatch:
     inputs:
       zip_path:
