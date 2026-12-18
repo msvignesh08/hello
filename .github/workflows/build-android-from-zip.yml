@@ -4,7 +4,6 @@ on:
   push:
     paths:
       - "input/*.zip"
-      - ".github/workflows/build-android-from-zip.yml"
   workflow_dispatch:
     inputs:
       zip_path:
@@ -85,7 +84,7 @@ jobs:
 
                   mode = info.external_attr >> 16
                   if stat.S_ISLNK(mode):
-                      raise SystemExit(f"Symbolic links are not allowed in input ZIPs: {name}")
+                      raise SystemExit(f"Symbolic links are not allowed: {name}")
 
                   if info.file_size > 250 * 1024 * 1024:
                       raise SystemExit(f"ZIP entry is too large: {name}")
@@ -106,8 +105,7 @@ jobs:
         run: |
           WRAPPER="$(find android-source -type f -name gradlew -print -quit)"
           if [[ -z "$WRAPPER" ]]; then
-            echo "::error::No gradlew found. The ZIP must contain an Android Studio/Gradle project."
-            echo "Expected a project containing gradlew and an app module."
+            echo "::error::No gradlew found. ZIP must contain an Android Studio/Gradle project."
             exit 1
           fi
 
